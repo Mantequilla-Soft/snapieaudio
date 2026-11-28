@@ -251,6 +251,7 @@ exports.uploadAudio = async (req, res) => {
     const audio = await AudioMessage.create(audioData);
 
     console.log(`✓ Audio created: ${audio.permlink}`);
+    await audioLimits.grantUsedBy(req, audio.permlink);
 
     // Add the MP3 companion in the background; the upload does not wait for it
     require('../jobs/mp3Worker').kick();
@@ -269,6 +270,8 @@ exports.uploadAudio = async (req, res) => {
     });
   } catch (error) {
     console.error('Error uploading audio:', error);
+    // A longer-audio grant taken for this upload goes back to the user.
+    await audioLimits.releaseGrant(req);
     
     // Specific error handling for IPFS issues
     if (error.code === 'ECONNREFUSED') {

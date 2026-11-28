@@ -144,6 +144,7 @@ passwords have no default: set your own.
 | `AUDIO_LIMIT_EXEMPT` | Comma list of usernames without limits | empty |
 | `AUDIO_IMPORT_API_KEYS` | Keys (also listed in `API_KEYS`) whose RSS imports are never counted | empty |
 | `AUDIO_PRO_USERS_COLLECTION` | Collection with the per-user `premium` flag | `embed-users` |
+| `AUDIO_LENGTH_GRANTS_COLLECTION` | Collection with one-use longer-audio grants | `audio_length_grants` |
 | `AUDIO_UPGRADE_URL` | `upgrade_url` in limit refusals, `{user}` is filled in | `https://3speak.tv/wallet/{user}#pro` |
 | `CHECKER_URL` | 3Speak checker, for podcast episodes and warm-up lookups | `https://checker.3speak.tv` |
 | `HIVE_API_NODES` | Comma list of Hive API nodes for post titles and account checks | `https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network` |
@@ -348,15 +349,22 @@ limited account may upload `AUDIO_LIMIT_PER_DAY` files per rolling 24 hours, eac
 - **Length:** the larger of the declared `duration` and the measured one (ffprobe, else an
   ffmpeg decode). The count is checked before the file is read and the length before it
   is pinned, so a refused upload stores nothing.
+- **Longer audio:** a one-use row in `audio_length_grants` (`AUDIO_LENGTH_GRANTS_COLLECTION`)
+  `{ user, extraSeconds, spendId, createdAt, expiresAt, usedAt: null }`, written by the
+  3Speak points shop, lets one free upload run up to the cap plus `extraSeconds`. The
+  oldest unused, unexpired grant that covers the file is taken with one atomic update on
+  `usedAt: null` once every other check has passed, gets `uploadPermlink` when the row is
+  written, and is handed back if the pin or the write fails.
 - Every lookup fails open: if the database, the checker or Hive cannot answer, the upload
-  goes through.
+  goes through. The grant lookup is the exception: without an answer a too-long file is
+  refused as if there were no grant.
 
 Refusals carry a stable `code`, a full sentence in `message` and a short `error`:
 
 ```json
 // 413
 { "error": "Audio too long", "code": "audio_too_long", "message": "…",
-  "max_seconds": 1200, "duration": 1320, "upgrade_url": "…" }
+  "max_seconds": 1200, "extra_seconds": 0, "duration": 1320, "upgrade_url": "…" }
 
 // 429, plus a Retry-After header
 { "error": "Daily audio upload limit reached", "code": "daily_audio_limit", "message": "…",
@@ -364,9 +372,10 @@ Refusals carry a stable `code`, a full sentence in `message` and a short `error`
 ```
 
 A `429` without `code` is the per-minute rate limit. `GET /api/audio/quota` answers
-`{ enabled, exempt, reason, audio: { limit, used, remaining, next_at, max_seconds } }`,
+`{ enabled, exempt, reason, audio: { limit, used, remaining, next_at, max_seconds, extra_seconds } }`,
 with `reason` one of `"pro"`, `"warmup"`, `"listed"` or `null`; exempt users get `null`
-limits.
+limits. `extra_seconds` is the largest unused longer-audio grant (0 without one, and
+always 0 for exempt users).
 
 ### Admin API
 

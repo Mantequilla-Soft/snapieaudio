@@ -20,8 +20,19 @@
  * public browser key) plus `X-Upload-Source: rss_import`, and their rows carry
  * `upload_source: "rss_import"`, which the count leaves out.
  *
+ * Longer audio (points shop): hangouts inserts one-use rows into
+ * `audio_length_grants` {user, extraSeconds, spendId, createdAt, expiresAt,
+ * usedAt: null}. A free upload longer than the cap but within cap + extraSeconds
+ * of an unused, unexpired grant goes through and uses up the oldest such grant
+ * (usedAt, then uploadPermlink once the row is written). The grant is taken
+ * with one findOneAndUpdate on usedAt: null after every other check passed, so
+ * two uploads cannot share it, and it is handed back if the pin or the write
+ * fails.
+ *
  * Every lookup FAILS OPEN: if Mongo, the checker or Hive cannot answer, the
- * upload goes through. AUDIO_DAILY_LIMITS_ENABLED=false switches it all off.
+ * upload goes through. The one exception is the grant lookup: when it cannot
+ * answer, a too-long file is refused as it would be without a grant.
+ * AUDIO_DAILY_LIMITS_ENABLED=false switches it all off.
  */
 const AudioMessage = require('../models/AudioMessage');
 
@@ -50,6 +61,7 @@ function config(env = process.env) {
     exempt: new Set(list(env.AUDIO_LIMIT_EXEMPT).map(norm)),
     importKeys: new Set(list(env.AUDIO_IMPORT_API_KEYS)),
     proCollection: env.AUDIO_PRO_USERS_COLLECTION || 'embed-users',
+    grantCollection: env.AUDIO_LENGTH_GRANTS_COLLECTION || 'audio_length_grants',
     checkerUrl: (env.CHECKER_URL || 'https://checker.3speak.tv').replace(/\/+$/, ''),
     hiveNodes: list(env.HIVE_API_NODES || 'https://api.hive.blog,https://api.deathwing.me,https://api.openhive.network'),
     upgradeUrl: env.AUDIO_UPGRADE_URL || 'https://3speak.tv/wallet/{user}#pro',
@@ -199,6 +211,71 @@ async function countedUploads(user, now = Date.now()) {
   return rows.map((r) => new Date(r.createdAt).getTime()).filter(Number.isFinite);
 }
 
+// ── longer audio grants (points shop) ────────────────────────────────────────
+const ownerNames = (user) => [...new Set([String(user).trim(), norm(user)])];
+
+/** Unused, unexpired grants of this user. */
+const openGrantQuery = (user, now) => ({
+  user: { $in: ownerNames(user) },
+  usedAt: null,
+  expiresAt: { $gt: new Date(now) },
+});
+
+/** The largest extra length (seconds) one open grant gives, or 0. Throws on a lookup error. */
+async function largestGrant(user, cfg = config(), now = Date.now()) {
+  const db = await exported.getDb();
+  const rows = await db.collection(cfg.grantCollection)
+    .find(openGrantQuery(user, now), { projection: { _id: 0, extraSeconds: 1 } })
+    .sort({ extraSeconds: -1 })
+    .limit(1)
+    .toArray();
+  const extra = Number(rows[0]?.extraSeconds);
+  return Number.isFinite(extra) && extra > 0 ? extra : 0;
+}
+
+/**
+ * Takes the oldest open grant that covers `needSeconds` beyond the cap, in one
+ * atomic update. → { _id, usedAt, extraSeconds } or null when none is left.
+ */
+async function claimGrant(user, needSeconds, cfg = config(), now = Date.now()) {
+  const db = await exported.getDb();
+  const usedAt = new Date(now);
+  const row = await db.collection(cfg.grantCollection).findOneAndUpdate(
+    { ...openGrantQuery(user, now), extraSeconds: { $gte: needSeconds } },
+    { $set: { usedAt } },
+    { sort: { createdAt: 1 }, returnDocument: 'after', projection: { _id: 1, usedAt: 1, extraSeconds: 1 } },
+  );
+  return row ? { _id: row._id, usedAt: row.usedAt || usedAt, extraSeconds: row.extraSeconds } : null;
+}
+
+/** After the audio row is written: note which upload used the grant. */
+async function grantUsedBy(req, uploadPermlink, cfg = config()) {
+  const grant = req.audioLimit?.grant;
+  if (!grant) return;
+  try {
+    const db = await exported.getDb();
+    await db.collection(cfg.grantCollection).updateOne({ _id: grant._id }, { $set: { uploadPermlink } });
+  } catch (err) {
+    console.warn(`[audioLimits] could not note upload ${uploadPermlink} on its length grant: ${err.message}`);
+  }
+}
+
+/** The upload failed after the grant was taken: hand it back. */
+async function releaseGrant(req, cfg = config()) {
+  const grant = req.audioLimit?.grant;
+  if (!grant) return;
+  req.audioLimit.grant = null;
+  try {
+    const db = await exported.getDb();
+    await db.collection(cfg.grantCollection).updateOne(
+      { _id: grant._id, usedAt: grant.usedAt, uploadPermlink: { $exists: false } },
+      { $set: { usedAt: null } },
+    );
+  } catch (err) {
+    console.warn(`[audioLimits] could not hand back a length grant: ${err.message}`);
+  }
+}
+
 /** ISO time to the second, rounded up so it is never a moment too early. */
 const isoSeconds = (ms) => new Date(Math.ceil(ms / 1000) * 1000).toISOString().replace(/\.000Z$/, 'Z');
 
@@ -234,14 +311,18 @@ function formatLength(seconds) {
 const upgradeUrlFor = (user, cfg) => cfg.upgradeUrl.replace('{user}', encodeURIComponent(norm(user)));
 
 /** 413 body: the file is longer than a free account may upload. */
-function tooLongBody(user, duration, cfg = config()) {
+function tooLongBody(user, duration, cfg = config(), extraSeconds = 0) {
   const rounded = Math.round(duration);
+  const extra = extraSeconds > 0
+    ? ` With your extra time the longest is ${formatLength(cfg.maxSeconds + extraSeconds)}.`
+    : '';
   return {
     error: 'Audio too long',
     code: 'audio_too_long',
-    message: `Free accounts can upload audio up to ${formatLength(cfg.maxSeconds)} long. `
+    message: `Free accounts can upload audio up to ${formatLength(cfg.maxSeconds)} long.${extra} `
       + `This file is ${formatLength(rounded)}. 3Speak Pro removes this limit.`,
     max_seconds: cfg.maxSeconds,
+    extra_seconds: extraSeconds,
     duration: rounded,
     upgrade_url: upgradeUrlFor(user, cfg),
   };
@@ -311,9 +392,21 @@ async function uploadGate(req, res, next) {
 async function checkBeforeStore(req, res, { user, duration }) {
   const cfg = config();
   if (!req.audioLimit?.limited || !cfg.enabled) return null;
-  if (Number.isFinite(duration) && duration > cfg.maxSeconds + DURATION_GRACE_SECONDS) {
-    res.status(413).json(tooLongBody(user, duration, cfg));
-    return true;
+  // Seconds beyond the cap that a length grant has to cover (0: within the cap).
+  const need = Number.isFinite(duration) && duration > cfg.maxSeconds + DURATION_GRACE_SECONDS
+    ? duration - cfg.maxSeconds - DURATION_GRACE_SECONDS
+    : 0;
+  let extra = 0;
+  if (need > 0) {
+    try {
+      extra = await exported.largestGrant(user, cfg);
+    } catch (err) {
+      console.warn(`[audioLimits] length grant lookup for ${user} failed: ${err.message}`);
+    }
+    if (extra < need) {
+      res.status(413).json(tooLongBody(user, duration, cfg, extra));
+      return true;
+    }
   }
   try {
     const q = quota(await exported.countedUploads(user), cfg);
@@ -323,6 +416,20 @@ async function checkBeforeStore(req, res, { user, duration }) {
     }
   } catch (err) {
     console.warn(`[audioLimits] recount for ${user} failed, not limiting: ${err.message}`);
+  }
+  if (need > 0) {
+    // Accepted: take the grant now, atomically. Null means another upload took it meanwhile.
+    let grant = null;
+    try {
+      grant = await exported.claimGrant(user, need, cfg);
+    } catch (err) {
+      console.warn(`[audioLimits] taking a length grant for ${user} failed: ${err.message}`);
+    }
+    if (!grant) {
+      res.status(413).json(tooLongBody(user, duration, cfg, 0));
+      return true;
+    }
+    req.audioLimit.grant = grant;
   }
   return null;
 }
@@ -334,7 +441,7 @@ async function quotaRoute(req, res) {
   if (!user) {
     return res.status(400).json({ error: 'Username required', message: 'Pass the X-User header or ?owner=' });
   }
-  const unlimited = (used) => ({ limit: null, used, remaining: null, next_at: null, max_seconds: null });
+  const unlimited = (used) => ({ limit: null, used, remaining: null, next_at: null, max_seconds: null, extra_seconds: 0 });
   if (!cfg.enabled) {
     return res.json({ enabled: false, exempt: true, reason: null, audio: unlimited(0) });
   }
@@ -346,7 +453,11 @@ async function quotaRoute(req, res) {
       return res.json({ enabled: true, exempt: true, reason, audio: unlimited(dates ? dates.length : 0) });
     }
     if (!dates) throw new Error('count failed');
-    return res.json({ enabled: true, exempt: false, reason: null, audio: { ...quota(dates, cfg), max_seconds: cfg.maxSeconds } });
+    const extra = await exported.largestGrant(user, cfg).catch(() => 0);
+    return res.json({
+      enabled: true, exempt: false, reason: null,
+      audio: { ...quota(dates, cfg), max_seconds: cfg.maxSeconds, extra_seconds: extra },
+    });
   } catch (err) {
     console.warn(`[audioLimits] quota for ${user} failed: ${err.message}`);
     // Fail open, like the upload itself.
@@ -371,6 +482,10 @@ const exported = {
   hiveAccountExists,
   exemption,
   countedUploads,
+  largestGrant,
+  claimGrant,
+  grantUsedBy,
+  releaseGrant,
   quota,
   formatLength,
   tooLongBody,
