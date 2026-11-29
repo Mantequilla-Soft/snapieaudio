@@ -17,6 +17,7 @@ const AudioMessage = require('./models/AudioMessage');
 const ENV_KEYS = [
   'AUDIO_DAILY_LIMITS_ENABLED', 'AUDIO_LIMIT_PER_DAY', 'AUDIO_MAX_DURATION_SECONDS', 'AUDIO_LIMIT_EXEMPT',
   'AUDIO_IMPORT_API_KEYS', 'AUDIO_UPGRADE_URL', 'CHECKER_URL', 'HIVE_API_NODES', 'IPFS_API_URL', 'FFPROBE_PATH',
+  'AUDIO_LENGTH_GRANTS_COLLECTION',
 ];
 const HOUR = 60 * 60 * 1000;
 
@@ -48,6 +49,7 @@ const uploadReq = (headers = {}) => ({ headers: { 'x-api-key': 'public-key', 'x-
 function freeUser(t, dates = []) {
   t.mock.method(limits, 'isPro', async () => false);
   t.mock.method(limits, 'isWarmup', async () => false);
+  t.mock.method(limits, 'largestGrant', async () => 0);
   return t.mock.method(limits, 'countedUploads', async () => dates);
 }
 
@@ -355,11 +357,14 @@ function controllerReq(audioLimit, body = {}) {
   };
 }
 
-function controllerMocks(t, { probed = null, dates = [] } = {}) {
+function controllerMocks(t, { probed = null, dates = [], grant = 0 } = {}) {
   t.mock.method(ContentCreator, 'canUserUpload', async () => ({ allowed: true, reason: null }));
   t.mock.method(ContentCreator, 'create', async () => ({}));
   t.mock.method(AudioMessage, 'create', async () => { throw new Error('must not be reached in this test'); });
   t.mock.method(limits, 'countedUploads', async () => dates);
+  t.mock.method(limits, 'largestGrant', async () => grant);
+  t.mock.method(limits, 'claimGrant', async () => (grant ? { _id: 'g1', usedAt: new Date(), extraSeconds: grant } : null));
+  t.mock.method(limits, 'releaseGrant', async () => {});
   return t.mock.method(audioDuration, 'probeDuration', async () => probed);
 }
 
@@ -374,6 +379,7 @@ test('upload: a probed length over 20 minutes is refused with 413 although the c
     code: 'audio_too_long',
     message: 'Free accounts can upload audio up to 20 minutes long. This file is 22 minutes. 3Speak Pro removes this limit.',
     max_seconds: 1200,
+    extra_seconds: 0,
     duration: 1320,
     upgrade_url: 'https://3speak.tv/wallet/alice#pro',
   });
@@ -415,6 +421,8 @@ test('upload: exempt and import uploads are never probed or refused for length',
   }
   assert.equal(probe.mock.callCount(), 0);
   assert.equal(AudioMessage.create.mock.callCount(), 0);
+  assert.equal(limits.largestGrant.mock.callCount(), 0);
+  assert.equal(limits.claimGrant.mock.callCount(), 0);
 });
 
 test('upload: a limited upload within the rules goes on to the pin', async (t) => {
@@ -424,6 +432,152 @@ test('upload: a limited upload within the rules goes on to the pin', async (t) =
   await audioController.uploadAudio(controllerReq({ limited: true, source: 'upload' }, { duration: '1199' }), res);
   assert.ok(![413, 429].includes(res.statusCode), `status ${res.statusCode}`);
   assert.equal(limits.countedUploads.mock.callCount(), 1);
+  assert.equal(limits.largestGrant.mock.callCount(), 0);
+  assert.equal(limits.claimGrant.mock.callCount(), 0);
+});
+
+// ── longer audio grants (points shop) ────────────────────────────────────────
+
+/** A fake db that records the calls made on the grants collection. */
+function grantsDb(answer = {}) {
+  const calls = [];
+  const db = {
+    collection: (name) => ({
+      find: (query, options) => {
+        calls.push({ op: 'find', name, query, options });
+        const chain = {
+          sort: (sort) => { calls.at(-1).sort = sort; return chain; },
+          limit: () => chain,
+          toArray: async () => answer.find || [],
+        };
+        return chain;
+      },
+      findOneAndUpdate: async (query, update, options) => {
+        calls.push({ op: 'findOneAndUpdate', name, query, update, options });
+        return answer.findOneAndUpdate ?? null;
+      },
+      updateOne: async (query, update) => {
+        calls.push({ op: 'updateOne', name, query, update });
+        return { matchedCount: 1, modifiedCount: 1 };
+      },
+    }),
+  };
+  return { db, calls };
+}
+
+test('largestGrant looks at unused, unexpired grants of this user only', async (t) => {
+  withEnv(t, {});
+  const { db, calls } = grantsDb({ find: [{ extraSeconds: 1200 }] });
+  t.mock.method(limits, 'getDb', async () => db);
+  const now = Date.parse('2026-11-28T12:00:00Z');
+  assert.equal(await limits.largestGrant('Alice', limits.config(), now), 1200);
+  const [call] = calls;
+  assert.equal(call.name, 'audio_length_grants');
+  assert.deepEqual(call.query.user, { $in: ['Alice', 'alice'] });
+  assert.equal(call.query.usedAt, null);
+  assert.equal(call.query.expiresAt.$gt.getTime(), now);
+  assert.deepEqual(call.sort, { extraSeconds: -1 });
+});
+
+test('largestGrant is 0 without a grant', async (t) => {
+  withEnv(t, {});
+  const { db } = grantsDb({ find: [] });
+  t.mock.method(limits, 'getDb', async () => db);
+  assert.equal(await limits.largestGrant('alice'), 0);
+});
+
+test('claimGrant takes the oldest open grant that covers the length, in one update on usedAt: null', async (t) => {
+  withEnv(t, {});
+  const usedAt = new Date('2026-11-28T12:00:00Z');
+  const { db, calls } = grantsDb({ findOneAndUpdate: { _id: 'g1', usedAt, extraSeconds: 1200 } });
+  t.mock.method(limits, 'getDb', async () => db);
+  const grant = await limits.claimGrant('alice', 300, limits.config(), usedAt.getTime());
+  assert.deepEqual(grant, { _id: 'g1', usedAt, extraSeconds: 1200 });
+  const [call] = calls;
+  assert.equal(call.op, 'findOneAndUpdate');
+  assert.equal(call.query.usedAt, null);
+  assert.deepEqual(call.query.extraSeconds, { $gte: 300 });
+  assert.equal(call.query.expiresAt.$gt.getTime(), usedAt.getTime());
+  assert.equal(call.update.$set.usedAt.getTime(), usedAt.getTime());
+  assert.deepEqual(call.options.sort, { createdAt: 1 });
+
+  const none = grantsDb({ findOneAndUpdate: null });
+  limits.getDb.mock.mockImplementation(async () => none.db);
+  assert.equal(await limits.claimGrant('alice', 300), null);
+});
+
+test('grantUsedBy notes the upload; releaseGrant hands an unused grant back', async (t) => {
+  withEnv(t, {});
+  const { db, calls } = grantsDb();
+  t.mock.method(limits, 'getDb', async () => db);
+  const usedAt = new Date();
+  await limits.grantUsedBy({ audioLimit: { grant: { _id: 'g1', usedAt } } }, 'abcd1234');
+  assert.deepEqual(calls[0].query, { _id: 'g1' });
+  assert.deepEqual(calls[0].update, { $set: { uploadPermlink: 'abcd1234' } });
+
+  const req = { audioLimit: { grant: { _id: 'g1', usedAt } } };
+  await limits.releaseGrant(req);
+  assert.deepEqual(calls[1].query, { _id: 'g1', usedAt, uploadPermlink: { $exists: false } });
+  assert.deepEqual(calls[1].update, { $set: { usedAt: null } });
+  assert.equal(req.audioLimit.grant, null);
+
+  // nothing to do without a grant
+  await limits.grantUsedBy({ audioLimit: {} }, 'x');
+  await limits.releaseGrant({ audioLimit: {} });
+  assert.equal(calls.length, 2);
+});
+
+test('upload: longer than the cap but within the grant goes on and takes the grant', async (t) => {
+  withEnv(t, { IPFS_API_URL: 'http://127.0.0.1:9' }); // nothing listens: stops at the pin
+  controllerMocks(t, { probed: 1900, grant: 1200 });
+  const req = controllerReq({ limited: true, source: 'upload' }, { duration: '1900' });
+  const res = createResponse();
+  await audioController.uploadAudio(req, res);
+  assert.ok(![413, 429].includes(res.statusCode), `status ${res.statusCode}`);
+  assert.equal(limits.claimGrant.mock.callCount(), 1);
+  const [user, need] = limits.claimGrant.mock.calls[0].arguments;
+  assert.equal(user, 'alice');
+  assert.equal(need, 1900 - 1200 - 1);
+  assert.equal(req.audioLimit.grant._id, 'g1');
+  // the pin failed, so the grant goes back
+  assert.equal(limits.releaseGrant.mock.callCount(), 1);
+});
+
+test('upload: longer than cap + grant is refused with 413 and the grant is not taken', async (t) => {
+  withEnv(t, {});
+  controllerMocks(t, { probed: 2500, grant: 1200 });
+  const res = createResponse();
+  await audioController.uploadAudio(controllerReq({ limited: true, source: 'upload' }, { duration: '2500' }), res);
+  assert.equal(res.statusCode, 413);
+  assert.equal(res.body.extra_seconds, 1200);
+  assert.equal(res.body.message, 'Free accounts can upload audio up to 20 minutes long. '
+    + 'With your extra time the longest is 40 minutes. This file is 41 minutes 40 seconds. 3Speak Pro removes this limit.');
+  assert.equal(limits.claimGrant.mock.callCount(), 0);
+});
+
+test('upload: a grant taken meanwhile, or a grant lookup that fails, is a 413', async (t) => {
+  withEnv(t, {});
+  controllerMocks(t, { probed: 1500, grant: 1200 });
+  limits.claimGrant.mock.mockImplementation(async () => null);
+  const res = createResponse();
+  await audioController.uploadAudio(controllerReq({ limited: true, source: 'upload' }, { duration: '1500' }), res);
+  assert.equal(res.statusCode, 413);
+  assert.equal(res.body.extra_seconds, 0);
+
+  limits.largestGrant.mock.mockImplementation(async () => { throw new Error('db down'); });
+  const res2 = createResponse();
+  await audioController.uploadAudio(controllerReq({ limited: true, source: 'upload' }, { duration: '1500' }), res2);
+  assert.equal(res2.statusCode, 413);
+  assert.equal(limits.claimGrant.mock.callCount(), 1);
+});
+
+test('upload: a full daily count is a 429 and keeps the grant', async (t) => {
+  withEnv(t, {});
+  controllerMocks(t, { probed: 1500, grant: 1200, dates: [Date.now() - 3 * HOUR, Date.now() - HOUR] });
+  const res = createResponse();
+  await audioController.uploadAudio(controllerReq({ limited: true, source: 'upload' }, { duration: '1500' }), res);
+  assert.equal(res.statusCode, 429);
+  assert.equal(limits.claimGrant.mock.callCount(), 0);
 });
 
 // ── GET /api/audio/quota ─────────────────────────────────────────────────────
@@ -439,7 +593,7 @@ test('quota: switched off says enabled false, exempt true', async (t) => {
   const res = await getQuota({ headers: { 'x-user': 'alice' } });
   assert.deepEqual(res.body, {
     enabled: false, exempt: true, reason: null,
-    audio: { limit: null, used: 0, remaining: null, next_at: null, max_seconds: null },
+    audio: { limit: null, used: 0, remaining: null, next_at: null, max_seconds: null, extra_seconds: 0 },
   });
 });
 
@@ -453,8 +607,22 @@ test('quota: a free user sees the allowance', async (t) => {
   assert.equal(res.body.exempt, false);
   assert.equal(res.body.reason, null);
   const { next_at, ...rest } = res.body.audio;
-  assert.deepEqual(rest, { limit: 2, used: 1, remaining: 1, max_seconds: 1200 });
+  assert.deepEqual(rest, { limit: 2, used: 1, remaining: 1, max_seconds: 1200, extra_seconds: 0 });
   assert.ok(Math.abs(Date.parse(next_at) - (at + 24 * HOUR)) <= 1000);
+});
+
+test('quota: extra_seconds is the largest open grant, 0 when the lookup fails', async (t) => {
+  withEnv(t, {});
+  freeUser(t, []);
+  limits.largestGrant.mock.mockImplementation(async () => 1200);
+  const res = await getQuota({ headers: { 'x-user': 'alice' } });
+  assert.equal(res.body.audio.extra_seconds, 1200);
+  assert.equal(res.body.audio.max_seconds, 1200);
+
+  limits.largestGrant.mock.mockImplementation(async () => { throw new Error('db down'); });
+  const res2 = await getQuota({ headers: { 'x-user': 'alice' } });
+  assert.equal(res2.body.exempt, false);
+  assert.equal(res2.body.audio.extra_seconds, 0);
 });
 
 test('quota: Pro, warm-up and listed users get their reason', async (t) => {
@@ -467,6 +635,7 @@ test('quota: Pro, warm-up and listed users get their reason', async (t) => {
     assert.equal(res.body.exempt, true);
     assert.equal(res.body.reason, reason);
     assert.equal(res.body.audio.limit, null);
+    assert.equal(res.body.audio.extra_seconds, 0);
   }
 });
 
